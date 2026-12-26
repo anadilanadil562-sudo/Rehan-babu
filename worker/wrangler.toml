@@ -31,7 +31,7 @@ SESSION_TTL_DAYS = "14"
 [[d1_databases]]
 binding = "DB"
 database_name = "rehan-ai-db"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "9c7a8de1-10a1-4e27-a351-d75fe73da422"
 migrations_dir = "../database/migrations"
 
 # Production environment override (optional)

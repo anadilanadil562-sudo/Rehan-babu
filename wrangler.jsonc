@@ -12,6 +12,14 @@
     "not_found_handling": "single-page-application",
     "run_worker_first": ["/api/*"]
   },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "rehan-ai-db",
+      "database_id": "9c7a8de1-10a1-4e27-a351-d75fe73da422",
+      "migrations_dir": "database/migrations"
+    }
+  ],
   "vars": {
     "APP_NAME": "REHAN AI",
     "APP_VERSION": "1.0.0",
@@ -27,13 +35,4 @@
     "COOKIE_SAME_SITE": "Lax",
     "SESSION_TTL_DAYS": "14"
   }
-  // Once you create your Cloudflare D1 database (rehan-ai-db), add:
-  // "d1_databases": [
-  //   {
-  //     "binding": "DB",
-  //     "database_name": "rehan-ai-db",
-  //     "database_id": "<your-d1-uuid>",
-  //     "migrations_dir": "database/migrations"
-  //   }
-  // ]
 }
