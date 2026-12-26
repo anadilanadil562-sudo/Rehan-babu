@@ -211,6 +211,7 @@ export const api = {
       language: LanguageCode;
       useSearch: boolean;
       regenerate?: boolean;
+      history?: Array<{ role: 'user' | 'assistant'; content: string }>;
       attachments: PendingAttachment[];
     },
     signal: AbortSignal
@@ -229,6 +230,7 @@ export const api = {
         language: payload.language,
         useSearch: payload.useSearch,
         regenerate: payload.regenerate ?? false,
+        history: payload.history,
         attachments: payload.attachments.map((a) => ({
           name: a.name,
           mimeType: a.mimeType,

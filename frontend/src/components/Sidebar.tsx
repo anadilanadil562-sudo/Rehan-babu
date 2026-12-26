@@ -133,59 +133,38 @@ export function Sidebar({
         </div>
 
         {/* Search box */}
-        {user && (
-          <div className="px-3 pb-2">
-            <div
-              className="flex items-center gap-2 rounded-xl border px-3 py-2"
-              style={{
-                background: 'var(--bg-surface)',
-                borderColor: 'var(--border)',
-              }}
-            >
-              <Search className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => onSearchChange(e.target.value)}
-                placeholder={strings.searchChats}
-                className="w-full bg-transparent text-xs outline-none"
-                style={{ color: 'var(--text-primary)' }}
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  onClick={() => onSearchChange('')}
-                  className="cursor-pointer opacity-70 hover:opacity-100"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </div>
+        <div className="px-3 pb-2">
+          <div
+            className="flex items-center gap-2 rounded-xl border px-3 py-2"
+            style={{
+              background: 'var(--bg-surface)',
+              borderColor: 'var(--border)',
+            }}
+          >
+            <Search className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => onSearchChange(e.target.value)}
+              placeholder={strings.searchChats}
+              className="w-full bg-transparent text-xs outline-none"
+              style={{ color: 'var(--text-primary)' }}
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => onSearchChange('')}
+                className="cursor-pointer opacity-70 hover:opacity-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
-        )}
+        </div>
 
         {/* Conversations List */}
         <div className="flex-1 overflow-y-auto px-2.5 py-1 space-y-1">
-          {!user ? (
-            <div
-              className="m-2 rounded-2xl border p-3.5 text-xs leading-relaxed"
-              style={{
-                background: 'var(--bg-surface)',
-                borderColor: 'var(--border)',
-                color: 'var(--text-secondary)',
-              }}
-            >
-              <p>{strings.guestHint}</p>
-              <button
-                type="button"
-                onClick={onOpenAuth}
-                className="mt-3 inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-violet-400/50 bg-violet-500/15 py-2 font-semibold text-violet-300 transition hover:bg-violet-500/25 cursor-pointer"
-              >
-                <LogIn className="h-3.5 w-3.5" />
-                {strings.signIn}
-              </button>
-            </div>
-          ) : conversations.length === 0 ? (
+          {conversations.length === 0 ? (
             <div className="px-3 py-8 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
               {strings.noChats}
             </div>

@@ -6,10 +6,10 @@ import {
   logUsage,
   touchUserLastActive,
 } from '../db/queries';
-import { requireAuth } from '../security/auth';
+import { getAuthContext } from '../security/auth';
 import { generateId, hashIp } from '../security/crypto';
 import { buildSecurityHeaders } from '../security/headers';
-import { enforceChatRateLimits } from '../security/ratelimit';
+import { enforceChatRateLimits, enforceGuestChatRateLimits } from '../security/ratelimit';
 import {
   ALLOWED_CHAT_MODES,
   ALLOWED_LANGUAGES,
@@ -30,6 +30,7 @@ import {
   type Env,
   type GroundingMetadataPayload,
   type LanguageCode,
+  type MessageRow,
 } from '../types';
 
 function getClientIp(request: Request): string {
@@ -44,18 +45,55 @@ function sseEncode(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
+function sanitizeGuestHistory(raw: unknown, maxMessages: number): MessageRow[] {
+  if (!Array.isArray(raw)) return [];
+  const slice = raw.slice(-maxMessages);
+  const out: MessageRow[] = [];
+  for (const item of slice) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const role = obj.role === 'assistant' ? 'assistant' : obj.role === 'user' ? 'user' : null;
+    const content = typeof obj.content === 'string' ? obj.content.trim().slice(0, 8000) : '';
+    if (!role || !content) continue;
+    out.push({
+      id: 'guest',
+      conversation_id: 'guest',
+      user_id: 'guest',
+      role,
+      content,
+      model: null,
+      mode: null,
+      attachments_json: null,
+      grounding_json: null,
+      tokens_estimate: 0,
+      status: 'completed',
+      error_message: null,
+      created_at: new Date().toISOString(),
+    });
+  }
+  return out;
+}
+
 export async function handleChatStream(request: Request, env: Env): Promise<Response> {
   const startedAt = Date.now();
-  const ctx = await requireAuth(request, env);
+  // Optional auth: if signed in with D1 ready, persist to D1; otherwise run login-free guest chat with strict IP rate limits.
+  const hasDb = Boolean(env.DB && typeof env.DB.prepare === 'function');
+  const ctx = hasDb ? await getAuthContext(request, env).catch(() => null) : null;
+  const isGuest = !ctx;
+
   const ipHash = await hashIp(getClientIp(request), env.SESSION_SECRET ?? '');
   const config = await loadRuntimeConfig(env);
 
   // Respect maintenance mode for non-admins
-  if (config.maintenanceMode && ctx.user.role !== 'admin') {
+  if (config.maintenanceMode && ctx?.user.role !== 'admin') {
     throw new HttpError(503, 'MAINTENANCE_MODE', config.maintenanceMessage);
   }
 
-  await enforceChatRateLimits(env, ctx.user.id, ipHash);
+  if (ctx) {
+    await enforceChatRateLimits(env, ctx.user.id, ipHash);
+  } else {
+    await enforceGuestChatRateLimits(env, ipHash);
+  }
 
   const body = await readJsonBody<Record<string, unknown>>(request, 12 * 1024 * 1024);
   const attachments = validateAttachments(body.attachments, env);
@@ -66,7 +104,7 @@ export async function handleChatStream(request: Request, env: Env): Promise<Resp
   const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
   const model = config.allowedModels.includes(requestedModel)
     ? requestedModel
-    : config.allowedModels.includes(ctx.user.preferred_model)
+    : ctx && config.allowedModels.includes(ctx.user.preferred_model)
       ? ctx.user.preferred_model
       : config.defaultModel;
 
@@ -76,60 +114,95 @@ export async function handleChatStream(request: Request, env: Env): Promise<Resp
 
   const language: LanguageCode = ALLOWED_LANGUAGES.has(body.language as LanguageCode)
     ? (body.language as LanguageCode)
-    : ctx.user.language;
-
-  // Ensure or create conversation
-  let conversationId = typeof body.conversationId === 'string' ? body.conversationId.trim() : '';
-  let isNewConversation = false;
-  if (conversationId) {
-    const conv = await getConversationForUser(env.DB, conversationId, ctx.user.id);
-    if (!conv) {
-      throw new HttpError(404, 'CONVERSATION_NOT_FOUND', 'Conversation not found.');
-    }
-  } else {
-    conversationId = generateId();
-    isNewConversation = true;
-    const autoTitle = sanitizeTitle(
-      messageText || (attachments[0]?.name ? `File: ${attachments[0].name}` : 'New Chat')
-    );
-    await env.DB.prepare(
-      `INSERT INTO conversations (id, user_id, title, model, mode)
-       VALUES (?, ?, ?, ?, ?)`
-    )
-      .bind(conversationId, ctx.user.id, autoTitle, model, mode)
-      .run();
-  }
-
-  // If regenerating last response, remove trailing assistant message
-  if (regenerate) {
-    const lastAssistant = await env.DB.prepare(
-      `SELECT id FROM messages
-       WHERE conversation_id = ? AND user_id = ? AND role = 'assistant'
-       ORDER BY created_at DESC, rowid DESC LIMIT 1`
-    )
-      .bind(conversationId, ctx.user.id)
-      .first<{ id: string }>();
-    if (lastAssistant) {
-      await env.DB.prepare('DELETE FROM messages WHERE id = ? AND user_id = ?')
-        .bind(lastAssistant.id, ctx.user.id)
-        .run();
-    }
-  }
+    : ctx?.user.language ?? 'hinglish';
 
   const maxContext = parseIntEnv(env.MAX_CONTEXT_MESSAGES, 30);
-  const history = await getRecentContextMessages(env.DB, conversationId, ctx.user.id, maxContext);
 
-  // If regenerating, exclude the last user message from history so we re-send it cleanly
+  let conversationId = typeof body.conversationId === 'string' ? body.conversationId.trim() : '';
+  let isNewConversation = false;
   let promptForGemini = messageText;
-  let contextHistory = history;
-  if (regenerate && history.length > 0 && history[history.length - 1].role === 'user') {
-    promptForGemini = history[history.length - 1].content;
-    contextHistory = history.slice(0, -1);
-  }
+  let contextHistory: MessageRow[] = [];
+  let memoryEnabled = false;
+  let memories: Awaited<ReturnType<typeof getApprovedMemories>> = [];
+  const userMessageId = generateId();
 
-  // Load memories ONLY if user explicitly enabled consent
-  const memoryEnabled = ctx.user.memory_enabled === 1;
-  const memories = memoryEnabled ? await getApprovedMemories(env.DB, ctx.user.id, 20) : [];
+  if (ctx) {
+    if (conversationId) {
+      const conv = await getConversationForUser(env.DB, conversationId, ctx.user.id);
+      if (!conv) {
+        throw new HttpError(404, 'CONVERSATION_NOT_FOUND', 'Conversation not found.');
+      }
+    } else {
+      conversationId = generateId();
+      isNewConversation = true;
+      const autoTitle = sanitizeTitle(
+        messageText || (attachments[0]?.name ? `File: ${attachments[0].name}` : 'New Chat')
+      );
+      await env.DB.prepare(
+        `INSERT INTO conversations (id, user_id, title, model, mode)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+        .bind(conversationId, ctx.user.id, autoTitle, model, mode)
+        .run();
+    }
+
+    if (regenerate) {
+      const lastAssistant = await env.DB.prepare(
+        `SELECT id FROM messages
+         WHERE conversation_id = ? AND user_id = ? AND role = 'assistant'
+         ORDER BY created_at DESC, rowid DESC LIMIT 1`
+      )
+        .bind(conversationId, ctx.user.id)
+        .first<{ id: string }>();
+      if (lastAssistant) {
+        await env.DB.prepare('DELETE FROM messages WHERE id = ? AND user_id = ?')
+          .bind(lastAssistant.id, ctx.user.id)
+          .run();
+      }
+    }
+
+    const history = await getRecentContextMessages(env.DB, conversationId, ctx.user.id, maxContext);
+    contextHistory = history;
+    if (regenerate && history.length > 0 && history[history.length - 1].role === 'user') {
+      promptForGemini = history[history.length - 1].content;
+      contextHistory = history.slice(0, -1);
+    }
+
+    memoryEnabled = ctx.user.memory_enabled === 1;
+    memories = memoryEnabled ? await getApprovedMemories(env.DB, ctx.user.id, 20) : [];
+
+    if (!regenerate) {
+      const attachmentMeta = attachments.map((a) => ({
+        name: a.name,
+        mimeType: a.mimeType,
+        size: a.size,
+        kind: a.kind,
+      }));
+      await env.DB.prepare(
+        `INSERT INTO messages
+         (id, conversation_id, user_id, role, content, model, mode, attachments_json, tokens_estimate, status)
+         VALUES (?, ?, ?, 'user', ?, ?, ?, ?, ?, 'completed')`
+      )
+        .bind(
+          userMessageId,
+          conversationId,
+          ctx.user.id,
+          messageText || `[Attached: ${attachments.map((a) => a.name).join(', ')}]`,
+          model,
+          mode,
+          attachments.length > 0 ? JSON.stringify(attachmentMeta) : null,
+          estimateTokens(messageText)
+        )
+        .run();
+    }
+  } else {
+    // Guest mode: client manages local chat history and sends recent turns
+    if (!conversationId) {
+      conversationId = `guest-${generateId()}`;
+      isNewConversation = true;
+    }
+    contextHistory = sanitizeGuestHistory(body.history, Math.min(maxContext, 20));
+  }
 
   // Build Gemini request payload
   const geminiPayload = buildGeminiRequestBody({
@@ -143,34 +216,6 @@ export async function handleChatStream(request: Request, env: Env): Promise<Resp
     useSearch,
   });
 
-  // Save user message before calling Gemini (unless regenerating an existing prompt)
-  const userMessageId = generateId();
-  const attachmentMeta = attachments.map((a) => ({
-    name: a.name,
-    mimeType: a.mimeType,
-    size: a.size,
-    kind: a.kind,
-  }));
-
-  if (!regenerate) {
-    await env.DB.prepare(
-      `INSERT INTO messages
-       (id, conversation_id, user_id, role, content, model, mode, attachments_json, tokens_estimate, status)
-       VALUES (?, ?, ?, 'user', ?, ?, ?, ?, ?, 'completed')`
-    )
-      .bind(
-        userMessageId,
-        conversationId,
-        ctx.user.id,
-        messageText || `[Attached: ${attachments.map((a) => a.name).join(', ')}]`,
-        model,
-        mode,
-        attachments.length > 0 ? JSON.stringify(attachmentMeta) : null,
-        estimateTokens(messageText)
-      )
-      .run();
-  }
-
   // Call Gemini streaming endpoint FIRST so HTTP errors (missing key, 429, 404, auth) fail loudly & cleanly
   let geminiResponse: Response;
   try {
@@ -181,18 +226,20 @@ export async function handleChatStream(request: Request, env: Env): Promise<Resp
         ? err
         : new HttpError(502, 'GEMINI_NETWORK_ERROR', err instanceof Error ? err.message : 'Failed to reach Gemini API.');
 
-    await logUsage(env.DB, {
-      userId: ctx.user.id,
-      ipHash,
-      endpoint: '/api/chat/stream',
-      model,
-      statusCode: httpErr.status,
-      latencyMs: Date.now() - startedAt,
-      inputChars: promptForGemini.length,
-      usedSearch: useSearch,
-      errorCode: httpErr.code,
-      errorMessage: httpErr.message,
-    });
+    if (hasDb) {
+      await logUsage(env.DB, {
+        userId: ctx?.user.id ?? null,
+        ipHash,
+        endpoint: '/api/chat/stream',
+        model,
+        statusCode: httpErr.status,
+        latencyMs: Date.now() - startedAt,
+        inputChars: promptForGemini.length,
+        usedSearch: useSearch,
+        errorCode: httpErr.code,
+        errorMessage: httpErr.message,
+      });
+    }
     throw httpErr;
   }
 
@@ -221,6 +268,7 @@ export async function handleChatStream(request: Request, env: Env): Promise<Resp
       send('meta', {
         conversationId,
         isNewConversation,
+        guest: isGuest,
         userMessageId: regenerate ? null : userMessageId,
         assistantMessageId,
         model,
@@ -255,7 +303,6 @@ export async function handleChatStream(request: Request, env: Env): Promise<Resp
                 send('delta', { text: chunk.text });
               }
               if (chunk.grounding) {
-                // Merge unique sources and queries across chunks
                 const current = grounding as GroundingMetadataPayload | null;
                 const existingQueries: Set<string> = new Set(current ? current.queries : []);
                 const existingSources: Map<string, { title: string; uri: string }> = new Map(
@@ -273,7 +320,6 @@ export async function handleChatStream(request: Request, env: Env): Promise<Resp
               if (parseErr instanceof HttpError) {
                 throw parseErr;
               }
-              // Ignore malformed partial SSE line
             }
           }
         }
@@ -287,50 +333,53 @@ export async function handleChatStream(request: Request, env: Env): Promise<Resp
           send('error', { code: errorCode, message: errorMessage });
         }
       } finally {
-        const finalContent = fullText || (status === 'error' ? '' : '');
-        if (finalContent || status === 'error') {
-          await env.DB.prepare(
-            `INSERT INTO messages
-             (id, conversation_id, user_id, role, content, model, mode, grounding_json, tokens_estimate, status, error_message)
-             VALUES (?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?)`
-          )
-            .bind(
-              assistantMessageId,
-              conversationId,
-              ctx.user.id,
-              finalContent,
-              model,
-              mode,
-              grounding ? JSON.stringify(grounding) : null,
-              estimateTokens(finalContent),
-              status,
-              errorMessage
+        if (ctx) {
+          if (fullText || status === 'error') {
+            await env.DB.prepare(
+              `INSERT INTO messages
+               (id, conversation_id, user_id, role, content, model, mode, grounding_json, tokens_estimate, status, error_message)
+               VALUES (?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?)`
             )
-            .run()
-            .catch(() => {});
+              .bind(
+                assistantMessageId,
+                conversationId,
+                ctx.user.id,
+                fullText,
+                model,
+                mode,
+                grounding ? JSON.stringify(grounding) : null,
+                estimateTokens(fullText),
+                status,
+                errorMessage
+              )
+              .run()
+              .catch(() => {});
 
-          await env.DB.prepare(
-            "UPDATE conversations SET model = ?, mode = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?"
-          )
-            .bind(model, mode, conversationId, ctx.user.id)
-            .run()
-            .catch(() => {});
+            await env.DB.prepare(
+              "UPDATE conversations SET model = ?, mode = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?"
+            )
+              .bind(model, mode, conversationId, ctx.user.id)
+              .run()
+              .catch(() => {});
+          }
+          await touchUserLastActive(env.DB, ctx.user.id).catch(() => {});
         }
 
-        await touchUserLastActive(env.DB, ctx.user.id).catch(() => {});
-        await logUsage(env.DB, {
-          userId: ctx.user.id,
-          ipHash,
-          endpoint: '/api/chat/stream',
-          model,
-          statusCode: status === 'error' ? 502 : 200,
-          latencyMs: Date.now() - startedAt,
-          inputChars: promptForGemini.length,
-          outputChars: fullText.length,
-          usedSearch: useSearch,
-          errorCode,
-          errorMessage,
-        });
+        if (hasDb) {
+          await logUsage(env.DB, {
+            userId: ctx?.user.id ?? null,
+            ipHash,
+            endpoint: '/api/chat/stream',
+            model,
+            statusCode: status === 'error' ? 502 : 200,
+            latencyMs: Date.now() - startedAt,
+            inputChars: promptForGemini.length,
+            outputChars: fullText.length,
+            usedSearch: useSearch,
+            errorCode,
+            errorMessage,
+          });
+        }
 
         send('done', {
           conversationId,

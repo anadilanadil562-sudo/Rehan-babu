@@ -58,6 +58,38 @@ const DEFAULT_PUBLIC_CONFIG: PublicAppConfig = {
 
 const UI_THEME_KEY = 'rehan_ui_theme';
 const UI_LANG_KEY = 'rehan_ui_language';
+const GUEST_CHATS_KEY = 'rehan_ai_guest_chats_v1';
+
+interface GuestChatEntry {
+  conversation: Conversation;
+  messages: ChatMessage[];
+}
+
+function readGuestChats(): GuestChatEntry[] {
+  try {
+    const raw = localStorage.getItem(GUEST_CHATS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as GuestChatEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeGuestChats(entries: GuestChatEntry[]): void {
+  try {
+    // Cap stored guest history to 40 conversations to stay well within browser quota
+    localStorage.setItem(GUEST_CHATS_KEY, JSON.stringify(entries.slice(0, 40)));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function makeGuestTitle(text: string): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean) return 'New Chat';
+  return clean.length > 48 ? `${clean.slice(0, 45)}...` : clean;
+}
 
 function getInitialTheme(): ThemeCode {
   try {
@@ -170,6 +202,19 @@ export function App() {
     }
   }, []);
 
+  const loadGuestConversations = useCallback((q = '') => {
+    const all = readGuestChats();
+    const needle = q.trim().toLowerCase();
+    const filtered = needle
+      ? all.filter(
+          (entry) =>
+            entry.conversation.title.toLowerCase().includes(needle) ||
+            entry.messages.some((m) => m.content.toLowerCase().includes(needle))
+        )
+      : all;
+    setConversations(filtered.map((e) => e.conversation));
+  }, []);
+
   const loadConversations = useCallback(async (q = '') => {
     try {
       const list = await api.listConversations(q);
@@ -198,18 +243,22 @@ export function App() {
         void loadConversations();
       })
       .catch(() => {
-        // Guest mode until user signs in
+        // Login-free guest mode: load local browser chat history
+        loadGuestConversations();
       });
-  }, [loadConfig, hydrateUser, loadConversations]);
+  }, [loadConfig, hydrateUser, loadConversations, loadGuestConversations]);
 
   // Search conversations debounce
   useEffect(() => {
-    if (!user) return;
     const timer = window.setTimeout(() => {
-      void loadConversations(searchQuery);
+      if (user) {
+        void loadConversations(searchQuery);
+      } else {
+        loadGuestConversations(searchQuery);
+      }
     }, 240);
     return () => window.clearTimeout(timer);
-  }, [searchQuery, user, loadConversations]);
+  }, [searchQuery, user, loadConversations, loadGuestConversations]);
 
   // Auto-scroll to bottom on new messages/deltas
   useEffect(() => {
@@ -257,6 +306,17 @@ export function App() {
     streamAbortRef.current?.abort();
     stopSpeaking();
     setSpeakingMessageId(null);
+    if (!user) {
+      const found = readGuestChats().find((e) => e.conversation.id === id);
+      if (found) {
+        setActiveConversationId(id);
+        setMessages(found.messages);
+        if (config.allowedModels.includes(found.conversation.model)) {
+          setModel(found.conversation.model);
+        }
+      }
+      return;
+    }
     try {
       const data = await api.getConversation(id);
       setActiveConversationId(id);
@@ -270,6 +330,16 @@ export function App() {
   };
 
   const handleRenameConversation = async (id: string, title: string) => {
+    if (!user) {
+      const next = readGuestChats().map((e) =>
+        e.conversation.id === id
+          ? { ...e, conversation: { ...e.conversation, title, updatedAt: new Date().toISOString() } }
+          : e
+      );
+      writeGuestChats(next);
+      loadGuestConversations(searchQuery);
+      return;
+    }
     try {
       const updated = await api.updateConversation(id, { title });
       setConversations((prev) => prev.map((c) => (c.id === id ? updated : c)));
@@ -279,6 +349,17 @@ export function App() {
   };
 
   const handleDeleteConversation = async (id: string) => {
+    if (!user) {
+      const next = readGuestChats().filter((e) => e.conversation.id !== id);
+      writeGuestChats(next);
+      loadGuestConversations(searchQuery);
+      if (activeConversationId === id) {
+        setActiveConversationId(null);
+        setMessages([]);
+      }
+      showToast('Conversation deleted.', 'info');
+      return;
+    }
     try {
       await api.deleteConversation(id);
       setConversations((prev) => prev.filter((c) => c.id !== id));
@@ -293,6 +374,23 @@ export function App() {
   };
 
   const handleExportConversation = async (id: string, format: 'md' | 'json' | 'txt') => {
+    if (!user) {
+      const entry = readGuestChats().find((e) => e.conversation.id === id);
+      if (!entry) return;
+      const safe = entry.conversation.title.replace(/[^a-zA-Z0-9-_ ]+/g, '').trim().replace(/\s+/g, '-') || 'rehan-ai-chat';
+      if (format === 'json') {
+        const blob = new Blob([JSON.stringify(entry, null, 2)], { type: 'application/json' });
+        triggerBlobDownload(blob, `${safe}.json`);
+      } else if (format === 'txt') {
+        const txt = entry.messages.map((m) => `[${m.role.toUpperCase()}]\n${m.content}`).join('\n\n');
+        triggerBlobDownload(new Blob([txt], { type: 'text/plain' }), `${safe}.txt`);
+      } else {
+        const md = `# ${entry.conversation.title}\n\n` + entry.messages.map((m) => `### ${m.role === 'user' ? 'User' : 'REHAN AI'}\n\n${m.content}`).join('\n\n---\n\n');
+        triggerBlobDownload(new Blob([md], { type: 'text/markdown' }), `${safe}.md`);
+      }
+      showToast(`Exported ${safe}.${format}`, 'info');
+      return;
+    }
     try {
       const { blob, filename } = await api.exportConversation(id, format);
       triggerBlobDownload(blob, filename);
@@ -330,19 +428,21 @@ export function App() {
     overrideSearch?: boolean;
     regenerate?: boolean;
   }) => {
-    if (!user) {
-      setAuthOpen(true);
-      showToast('Please sign in to chat with REHAN AI.', 'info');
-      return;
-    }
-
     const isRegen = Boolean(opts?.regenerate);
+    const isGuest = !user;
+    const prevMessages = messages;
     const text = (opts?.overrideText ?? input).trim();
     const activeMode = opts?.overrideMode ?? mode;
     const activeSearch = opts?.overrideSearch ?? useSearch;
     const currentAttachments = isRegen ? [] : [...attachments];
 
-    if (!isRegen && !text && currentAttachments.length === 0) return;
+    let promptText = text;
+    if (isGuest && isRegen) {
+      const lastUser = [...prevMessages].reverse().find((m) => m.role === 'user');
+      promptText = lastUser?.content ?? text;
+    }
+
+    if (!isRegen && !promptText && currentAttachments.length === 0) return;
     if (isStreaming) return;
 
     const controller = new AbortController();
@@ -351,13 +451,29 @@ export function App() {
 
     const tempAssistantId = `temp-ai-${Date.now()}`;
     const nowIso = new Date().toISOString();
+    let lastUserIdx = -1;
+    for (let i = prevMessages.length - 1; i >= 0; i--) {
+      if (prevMessages[i].role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    const guestHistory = isGuest
+      ? (isRegen ? prevMessages.slice(0, Math.max(0, lastUserIdx)) : prevMessages)
+          .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content.trim())
+          .slice(-20)
+          .map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content }))
+      : undefined;
+
+    let userMsgObj: ChatMessage | null = null;
+    let nextMessagesSnapshot: ChatMessage[] = [];
 
     if (!isRegen) {
-      const tempUserMsg: ChatMessage = {
+      userMsgObj = {
         id: `temp-user-${Date.now()}`,
         conversationId: activeConversationId || 'pending',
         role: 'user',
-        content: text || `[Attached: ${currentAttachments.map((a) => a.name).join(', ')}]`,
+        content: promptText || `[Attached: ${currentAttachments.map((a) => a.name).join(', ')}]`,
         attachments: currentAttachments.map((a) => ({
           name: a.name,
           mimeType: a.mimeType,
@@ -367,56 +483,57 @@ export function App() {
         status: 'completed',
         createdAt: nowIso,
       };
+      const assistantPlaceholder: ChatMessage = {
+        id: tempAssistantId,
+        conversationId: activeConversationId || 'pending',
+        role: 'assistant',
+        content: '',
+        model,
+        mode: activeMode,
+        status: 'streaming',
+        createdAt: nowIso,
+      };
+      nextMessagesSnapshot = [...prevMessages, userMsgObj, assistantPlaceholder];
       setInput('');
       setAttachments([]);
-      setMessages((prev) => [
-        ...prev,
-        tempUserMsg,
-        {
-          id: tempAssistantId,
-          conversationId: activeConversationId || 'pending',
-          role: 'assistant',
-          content: '',
-          model,
-          mode: activeMode,
-          status: 'streaming',
-          createdAt: nowIso,
-        },
-      ]);
+      setMessages(nextMessagesSnapshot);
     } else {
-      // Remove last assistant message and append streaming placeholder
-      setMessages((prev) => {
-        const copy = [...prev];
-        if (copy.length > 0 && copy[copy.length - 1].role === 'assistant') {
-          copy.pop();
-        }
-        copy.push({
-          id: tempAssistantId,
-          conversationId: activeConversationId || 'pending',
-          role: 'assistant',
-          content: '',
-          model,
-          mode: activeMode,
-          status: 'streaming',
-          createdAt: nowIso,
-        });
-        return copy;
+      const copy = [...prevMessages];
+      if (copy.length > 0 && copy[copy.length - 1].role === 'assistant') {
+        copy.pop();
+      }
+      copy.push({
+        id: tempAssistantId,
+        conversationId: activeConversationId || 'pending',
+        role: 'assistant',
+        content: '',
+        model,
+        mode: activeMode,
+        status: 'streaming',
+        createdAt: nowIso,
       });
+      nextMessagesSnapshot = copy;
+      setMessages(nextMessagesSnapshot);
     }
 
     let streamedText = '';
+    let finalGrounding: GroundingMetadata | null = null;
+    let finalStatus: 'completed' | 'error' | 'stopped' = 'completed';
+    let finalErrorMsg: string | null = null;
+    let finalAssistantId = tempAssistantId;
     let resolvedConvId = activeConversationId;
 
     try {
       const response = await api.streamChat(
         {
           conversationId: activeConversationId ?? undefined,
-          message: text,
+          message: promptText,
           model,
           mode: activeMode,
           language,
           useSearch: activeSearch,
           regenerate: isRegen,
+          history: guestHistory,
           attachments: currentAttachments,
         },
         controller.signal
@@ -443,18 +560,21 @@ export function App() {
             );
           } else if (evt.event === 'grounding') {
             const g = JSON.parse(evt.data) as GroundingMetadata;
+            finalGrounding = g;
             setMessages((prev) =>
               prev.map((m) => (m.id === tempAssistantId ? { ...m, grounding: g } : m))
             );
           } else if (evt.event === 'error') {
             const e = JSON.parse(evt.data) as { message?: string };
+            finalStatus = 'error';
+            finalErrorMsg = e.message || 'Streaming error occurred.';
             setMessages((prev) =>
               prev.map((m) =>
                 m.id === tempAssistantId
                   ? {
                       ...m,
                       status: 'error',
-                      errorMessage: e.message || 'Streaming error occurred.',
+                      errorMessage: finalErrorMsg,
                     }
                   : m
               )
@@ -465,27 +585,65 @@ export function App() {
               assistantMessageId: string;
               grounding?: GroundingMetadata | null;
             };
+            finalStatus = done.status;
+            finalAssistantId = done.assistantMessageId || tempAssistantId;
+            finalGrounding = done.grounding ?? finalGrounding;
             setMessages((prev) =>
               prev.map((m) =>
                 m.id === tempAssistantId
                   ? {
                       ...m,
-                      id: done.assistantMessageId || m.id,
+                      id: finalAssistantId,
                       status: done.status,
-                      grounding: done.grounding ?? m.grounding,
+                      grounding: finalGrounding,
                     }
                   : m
               )
             );
             if (done.status === 'completed' && voiceAutoSpeak && streamedText) {
-              handleSpeak(streamedText, done.assistantMessageId || tempAssistantId);
+              handleSpeak(streamedText, finalAssistantId);
             }
           }
         },
         controller.signal
       );
 
-      if (resolvedConvId) {
+      if (isGuest && resolvedConvId) {
+        const finalMsgs = nextMessagesSnapshot.map((m) =>
+          m.id === tempAssistantId
+            ? {
+                ...m,
+                id: finalAssistantId,
+                conversationId: resolvedConvId!,
+                content: streamedText,
+                grounding: finalGrounding,
+                status: finalStatus,
+                errorMessage: finalErrorMsg,
+              }
+            : { ...m, conversationId: resolvedConvId! }
+        );
+        const existing = readGuestChats();
+        const foundIdx = existing.findIndex((e) => e.conversation.id === resolvedConvId);
+        const title =
+          foundIdx >= 0
+            ? existing[foundIdx].conversation.title
+            : makeGuestTitle(promptText || currentAttachments[0]?.name || 'New Chat');
+        const entry: GuestChatEntry = {
+          conversation: {
+            id: resolvedConvId,
+            title,
+            model,
+            mode: activeMode,
+            pinned: foundIdx >= 0 ? existing[foundIdx].conversation.pinned : false,
+            createdAt: foundIdx >= 0 ? existing[foundIdx].conversation.createdAt : nowIso,
+            updatedAt: new Date().toISOString(),
+          },
+          messages: finalMsgs,
+        };
+        const updated = [entry, ...existing.filter((e) => e.conversation.id !== resolvedConvId)];
+        writeGuestChats(updated);
+        loadGuestConversations(searchQuery);
+      } else if (resolvedConvId) {
         void loadConversations(searchQuery);
       }
     } catch (err) {

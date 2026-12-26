@@ -62,6 +62,11 @@ export async function routeRequest(request: Request, env: Env): Promise<Response
       return await handleVerifyModels(request, env);
     }
 
+    // Chat streaming route (supports both authenticated D1 users and login-free guest mode)
+    if (path === '/api/chat/stream' && method === 'POST') {
+      return await handleChatStream(request, env);
+    }
+
     // Fail with clear guidance if D1 database binding is missing for DB-backed routes
     if (!env.DB) {
       throw new HttpError(
@@ -86,11 +91,6 @@ export async function routeRequest(request: Request, env: Env): Promise<Response
     }
     if (path === '/api/auth/preferences' && method === 'PATCH') {
       return await handleUpdatePreferences(request, env);
-    }
-
-    // Chat streaming route
-    if (path === '/api/chat/stream' && method === 'POST') {
-      return await handleChatStream(request, env);
     }
 
     // Tools routes

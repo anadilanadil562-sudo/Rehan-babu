@@ -463,3 +463,42 @@ test('Validation rejects unsupported file types and oversized messages', async (
   assert.equal((await badFileRes.json()).error.code, 'UNSUPPORTED_FILE_TYPE');
   db.close();
 });
+
+test('Guest mode chat streams directly without login or D1 tables while rate-limiting per IP', async () => {
+  // No DB binding at all!
+  const env = makeEnv(undefined, { GEMINI_API_KEY: 'mock-key-for-guest-test' });
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(
+      'data: {"candidates":[{"content":{"parts":[{"text":"Guest reply OK!"}],"role":"model"}}]}\n\n',
+      { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+    );
+
+  try {
+    const res = await routeRequest(
+      new Request('https://api.example.com/api/chat/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '1.2.3.4' },
+        body: JSON.stringify({
+          message: 'Hi without login',
+          model: 'gemini-3.8-flash',
+          history: [{ role: 'user', content: 'Previous turn' }],
+        }),
+      }),
+      env
+    );
+    assert.equal(res.status, 200);
+    const body = await res.text();
+    assert.ok(body.includes('"guest":true'));
+    assert.ok(body.includes('Guest reply OK!'));
+
+    // Admin route must STILL be blocked without auth
+    const adminRes = await routeRequest(
+      new Request('https://api.example.com/api/admin/stats'),
+      env
+    );
+    assert.ok(adminRes.status === 401 || adminRes.status === 503);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
