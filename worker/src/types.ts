@@ -1,6 +1,7 @@
 export interface Env {
   DB: D1Database;
-  // Secrets (set via wrangler secret put / .dev.vars)
+  ASSETS?: Fetcher;
+  // Secrets (set via wrangler secret put / Cloudflare Dashboard)
   GEMINI_API_KEY?: string;
   ADMIN_EMAIL?: string;
   SESSION_SECRET?: string;

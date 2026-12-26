@@ -4,12 +4,19 @@ import type { Env } from '../types';
 
 export async function handleHealth(request: Request, env: Env): Promise<Response> {
   let dbOk = false;
+  let dbStatus: 'connected' | 'not_bound' | 'error' = 'error';
   let dbError: string | null = null;
-  try {
-    await env.DB.prepare('SELECT 1 AS ok').first();
-    dbOk = true;
-  } catch (err) {
-    dbError = err instanceof Error ? err.message : 'Database connection error';
+  if (!env.DB) {
+    dbStatus = 'not_bound';
+    dbError = 'Cloudflare D1 binding "DB" is not attached yet. Bind D1 database "rehan-ai-db" in Worker Settings -> Bindings.';
+  } else {
+    try {
+      await env.DB.prepare('SELECT 1 AS ok').first();
+      dbOk = true;
+      dbStatus = 'connected';
+    } catch (err) {
+      dbError = err instanceof Error ? err.message : 'Database connection error';
+    }
   }
 
   const config = await loadRuntimeConfig(env);
@@ -25,7 +32,7 @@ export async function handleHealth(request: Request, env: Env): Promise<Response
       version: config.appVersion,
       timestamp: new Date().toISOString(),
       checks: {
-        database: dbOk ? 'connected' : 'error',
+        database: dbStatus,
         databaseError: dbError,
         geminiKeyConfigured: geminiConfigured,
         maintenanceMode: config.maintenanceMode,

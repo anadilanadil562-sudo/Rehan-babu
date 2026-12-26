@@ -43,6 +43,11 @@ export async function routeRequest(request: Request, env: Env): Promise<Response
   }
 
   try {
+    // Serve static frontend PWA assets for non-API requests when bundled with Cloudflare Workers Assets
+    if (!path.startsWith('/api/') && env.ASSETS) {
+      return await env.ASSETS.fetch(request);
+    }
+
     // Public health & config
     if (path === '/' || path === '/api/health') {
       if (method === 'GET') return await handleHealth(request, env);
@@ -55,6 +60,15 @@ export async function routeRequest(request: Request, env: Env): Promise<Response
     }
     if (path === '/api/models/verify' && method === 'GET') {
       return await handleVerifyModels(request, env);
+    }
+
+    // Fail with clear guidance if D1 database binding is missing for DB-backed routes
+    if (!env.DB) {
+      throw new HttpError(
+        503,
+        'DATABASE_NOT_BOUND',
+        'Cloudflare D1 database ("DB") is not attached to this Worker yet. Create D1 "rehan-ai-db", run migrations, and attach it in Worker Settings -> Bindings.'
+      );
     }
 
     // Auth routes
@@ -155,7 +169,7 @@ export async function routeRequest(request: Request, env: Env): Promise<Response
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     // Opportunistically clean expired rate-limit rows ~2% of requests
-    if (Math.random() < 0.02) {
+    if (env.DB && Math.random() < 0.02) {
       ctx.waitUntil(cleanupExpiredRateLimits(env.DB).catch(() => {}));
     }
     return routeRequest(request, env);
