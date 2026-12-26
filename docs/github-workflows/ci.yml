@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22+
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install worker dependencies
+        run: pnpm --dir worker install --frozen-lockfile=false
+
+      - name: Install frontend dependencies
+        run: pnpm --dir frontend install --frozen-lockfile=false
+
+      - name: Typecheck Worker & Frontend
+        run: pnpm typecheck
+
+      - name: Run automated tests (Schema, PWA, Worker)
+        run: pnpm test
+
+      - name: Build Frontend PWA
+        run: pnpm build

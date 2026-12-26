@@ -1,0 +1,46 @@
+# Cloudflare Workers Configuration for REHAN AI
+# Docs: https://developers.cloudflare.com/workers/wrangler/configuration/
+#
+# Secrets (DO NOT put in this file! Set with `wrangler secret put`):
+#   wrangler secret put GEMINI_API_KEY
+#   wrangler secret put ADMIN_EMAIL
+#   wrangler secret put SESSION_SECRET
+
+name = "rehan-ai-api"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+APP_NAME = "REHAN AI"
+APP_VERSION = "1.0.0"
+DEFAULT_MODEL = "gemini-3.8-flash"
+FALLBACK_MODELS = "gemini-3.5-flash-lite"
+IMAGE_MODEL = ""
+ALLOWED_ORIGINS = "https://rehan-ai.pages.dev,http://localhost:5173,http://127.0.0.1:5173"
+RATE_LIMIT_PER_MINUTE = "15"
+RATE_LIMIT_PER_DAY = "150"
+MAX_MESSAGE_CHARS = "16000"
+MAX_ATTACHMENT_BYTES = "4194304"
+MAX_CONTEXT_MESSAGES = "30"
+COOKIE_SAME_SITE = "None"
+SESSION_TTL_DAYS = "14"
+
+# Cloudflare D1 Database Binding
+# Replace database_id with the UUID printed by: wrangler d1 create rehan-ai-db
+[[d1_databases]]
+binding = "DB"
+database_name = "rehan-ai-db"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "../database/migrations"
+
+# Production environment override (optional)
+[env.production]
+name = "rehan-ai-api"
+[env.production.vars]
+APP_NAME = "REHAN AI"
+APP_VERSION = "1.0.0"
+DEFAULT_MODEL = "gemini-3.8-flash"
+FALLBACK_MODELS = "gemini-3.5-flash-lite"
+ALLOWED_ORIGINS = "https://rehan-ai.pages.dev"
+COOKIE_SAME_SITE = "None"

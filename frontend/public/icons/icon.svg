@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="REHAN AI Logo">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="52%" stop-color="#4f46e5"/>
+      <stop offset="100%" stop-color="#2563eb"/>
+    </linearGradient>
+    <radialGradient id="aura" cx="30%" cy="24%" r="60%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#0b0d17" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#bgGrad)"/>
+  <rect width="512" height="512" rx="116" fill="url(#aura)"/>
+  <circle cx="256" cy="256" r="186" fill="none" stroke="#ffffff" stroke-opacity="0.22" stroke-width="6"/>
+  <path d="M174 364V148h86c48 0 82 28 82 70 0 36-24 62-62 68l66 78h-58l-58-72h-10v72h-46zm46-112h36c24 0 38-12 38-32s-14-32-38-32h-36v64z" fill="#ffffff"/>
+  <path d="M368 96l12 38 38 12-38 12-12 38-12-38-38-12 38-12z" fill="#bae6fd"/>
+</svg>
